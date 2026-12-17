@@ -1,0 +1,16 @@
+#!/data/data/com.termux/files/usr/bin/bash
+MSG="$*"
+if [ -z "$MSG" ]; then
+    MSG="Hello from Galaxy A33! Type a reply:"
+fi
+B64=$(printf "%s" "$MSG" | base64 -w 0)
+pc "del /Q C:\\Users\\Public\\pc_reply.txt 2>nul & powershell -NoLogo -NoProfile -Command \"[IO.File]::WriteAllText('C:\\Users\\Public\\pc_msg.txt', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$B64')), [Text.Encoding]::UTF8)\" & gui powershell.exe -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\System32\\pc_chat_box.ps1"
+while true; do
+    REPLY=$(pc "chcp 65001 >nul & if exist C:\\Users\\Public\\pc_reply.txt type C:\\Users\\Public\\pc_reply.txt" 2>/dev/null | tr -d '\r')
+    if [ -n "$REPLY" ]; then
+        echo "$REPLY"
+        pc "del /Q C:\\Users\\Public\\pc_reply.txt 2>nul"
+        break
+    fi
+    sleep 1
+done

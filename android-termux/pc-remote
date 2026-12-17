@@ -1,0 +1,2025 @@
+#!/data/data/com.termux/files/usr/bin/python3
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = 8080
+AGENT_PORT = 29555
+STREAM_PORT = 8888
+CHUNK_SIZE = 256 * 1024
+TAILSCALE_IP = "100.76.65.63"
+SSH_CONFIG = os.path.expanduser("~/.ssh/config")
+PHONE_STORAGE_ROOT = os.path.realpath(os.path.expanduser("~/storage/shared"))
+PHONE_DOWNLOAD_DIR = os.path.join(PHONE_STORAGE_ROOT, "Download")
+
+def check_host(ip, port, timeout=0.35):
+    try:
+        import socket
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def encode_ps(ps_script):
+    return base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+
+def get_pc_ip():
+    curr = None
+    try:
+        with open(SSH_CONFIG, "r") as f:
+            m = re.search(r"HostName\s+([0-9.]+)", f.read())
+            if m:
+                curr = m.group(1)
+    except Exception:
+        pass
+
+    # 1. Fast check current IP (~2ms on Hotspot)
+    if curr and curr != TAILSCALE_IP and (check_host(curr, AGENT_PORT, 0.25) or check_host(curr, STREAM_PORT, 0.25) or check_host(curr, 22, 0.25)):
+        return curr
+
+    # 2. If Hotspot / Wi-Fi is active with a new dynamic subnet, auto-discover in <0.4s
+    try:
+        r = subprocess.run(["/data/data/com.termux/files/usr/bin/pc-discover"], timeout=2.5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            with open(SSH_CONFIG, "r") as f:
+                m = re.search(r"HostName\s+([0-9.]+)", f.read())
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+
+    # 3. Fallback to Tailscale worldwide IP
+    if check_host(TAILSCALE_IP, AGENT_PORT, 0.9) or check_host(TAILSCALE_IP, STREAM_PORT, 0.9) or check_host(TAILSCALE_IP, 22, 0.9):
+        if curr != TAILSCALE_IP and os.path.exists(SSH_CONFIG):
+            try:
+                with open(SSH_CONFIG, "r") as f:
+                    cfg = f.read()
+                cfg = re.sub(r"HostName\s+[0-9.]+", f"HostName {TAILSCALE_IP}", cfg)
+                with open(SSH_CONFIG, "w") as f:
+                    f.write(cfg)
+            except Exception:
+                pass
+        return TAILSCALE_IP
+
+    return curr or TAILSCALE_IP
+
+def call_agent(path_and_query, timeout=2.5):
+    ip = get_pc_ip()
+    url = f"http://{ip}:{AGENT_PORT}{path_and_query}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        # Fallback: auto-discover IP & ensure PCAgent task is running via SSH
+        try:
+            subprocess.run(["/data/data/com.termux/files/usr/bin/pc", 'schtasks /Run /TN "PCAgent" >nul 2>&1'], timeout=4)
+            ip = get_pc_ip()
+            url = f"http://{ip}:{AGENT_PORT}{path_and_query}"
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+def set_pc_clip(text):
+    if text is None:
+        text = ""
+    # Try fast C# endpoint first if text fits in cp1252 and URL query length
+    try:
+        text.encode("cp1252")
+        if len(text) < 7000:
+            qs = urllib.parse.quote(text, encoding="cp1252")
+            res = call_agent(f"/clip?text={qs}", timeout=3.0)
+            if res.get("ok"):
+                return {"ok": True, "msg": "Copied to PC Clipboard!"}
+    except Exception:
+        pass
+
+    # Reliable fallback for full UTF-8 / Emojis / large text using Session 1 PowerShell
+    try:
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        cmd = f'gui powershell -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -Command "Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'{b64}\')))"'
+        subprocess.run(["/data/data/com.termux/files/usr/bin/pc", cmd], timeout=6)
+        return {"ok": True, "msg": "Copied to PC Clipboard!"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def get_pc_clip():
+    res = call_agent("/clip_get", timeout=3.0)
+    if not res.get("ok"):
+        return res
+    txt = res.get("text", "")
+    try:
+        # Recover UTF-8 if decoded via cp1252 by .NET HttpListener
+        fixed = txt.encode("cp1252").decode("utf-8")
+        return {"ok": True, "text": fixed}
+    except Exception:
+        return {"ok": True, "text": txt}
+
+def get_phone_clip():
+    try:
+        p = subprocess.run(["termux-clipboard-get"], capture_output=True, text=True, timeout=2.5)
+        return {"ok": True, "text": p.stdout}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "text": ""}
+
+def set_phone_clip(text):
+    try:
+        subprocess.run(["termux-clipboard-set"], input=text, text=True, timeout=2.5)
+        return {"ok": True, "msg": "Copied to Phone Clipboard!"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def format_size(size):
+    if size is None:
+        return "0 B"
+    for u in ["B", "KB", "MB", "GB", "TB"]:
+        if size < 1024.0:
+            return f"{size:.1f} {u}" if u != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{size:.1f} PB"
+
+def ensure_stream_server(ip):
+    t = 1.0 if ip == TAILSCALE_IP else 0.35
+    if check_host(ip, STREAM_PORT, t):
+        return True
+    try:
+        subprocess.run(["/data/data/com.termux/files/usr/bin/pc", 'schtasks /Run /TN "PCStreamServer" >nul 2>&1'], timeout=5)
+        for _ in range(4):
+            time.sleep(0.4)
+            if check_host(ip, STREAM_PORT, t):
+                return True
+    except Exception:
+        pass
+    return check_host(ip, STREAM_PORT, t)
+
+def browse_phone_storage(req_dir=""):
+    shortcuts = {
+        "": os.path.join(PHONE_STORAGE_ROOT, "Download"),
+        "Download": os.path.join(PHONE_STORAGE_ROOT, "Download"),
+        "Camera": os.path.join(PHONE_STORAGE_ROOT, "DCIM", "Camera"),
+        "Pictures": os.path.join(PHONE_STORAGE_ROOT, "Pictures"),
+        "Movies": os.path.join(PHONE_STORAGE_ROOT, "Movies"),
+        "Music": os.path.join(PHONE_STORAGE_ROOT, "Music"),
+        "Documents": os.path.join(PHONE_STORAGE_ROOT, "Documents"),
+        "Root": PHONE_STORAGE_ROOT,
+    }
+    target = shortcuts.get(req_dir, req_dir)
+    target = os.path.realpath(os.path.expanduser(target))
+    if not target.startswith(PHONE_STORAGE_ROOT) or not os.path.exists(target):
+        target = os.path.join(PHONE_STORAGE_ROOT, "Download")
+
+    folders = []
+    files = []
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append({"name": entry.name, "path": entry.path})
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat()
+                        files.append({
+                            "name": entry.name,
+                            "path": entry.path,
+                            "size": st.st_size,
+                            "size_str": format_size(st.st_size),
+                            "mtime": st.st_mtime,
+                            "mtime_str": time.strftime("%b %d %H:%M", time.localtime(st.st_mtime))
+                        })
+                except OSError:
+                    continue
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+    folders.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["mtime"], reverse=True)
+    parent = os.path.dirname(target) if target != PHONE_STORAGE_ROOT else None
+    rel_display = target.replace(PHONE_STORAGE_ROOT, "Phone Storage") or "Phone Storage"
+    return {
+        "ok": True,
+        "current_path": target,
+        "display_path": rel_display,
+        "parent_path": parent,
+        "folders": folders[:60],
+        "files": files[:80]
+    }
+
+def push_phone_file_to_pc(phone_path, pc_dest="C:\\Users\\ebbeh\\Downloads"):
+    real_path = os.path.realpath(os.path.expanduser(phone_path))
+    if not os.path.isfile(real_path):
+        return {"ok": False, "error": "File not found on phone"}
+    ip = get_pc_ip()
+    filename = os.path.basename(real_path)
+    file_size = os.path.getsize(real_path)
+
+    if ensure_stream_server(ip):
+        try:
+            q_path = urllib.parse.quote(pc_dest)
+            q_name = urllib.parse.quote(filename)
+            conn = http.client.HTTPConnection(ip, STREAM_PORT, timeout=60)
+            conn.putrequest("POST", f"/upload?path={q_path}&filename={q_name}")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(file_size))
+            conn.endheaders()
+            with open(real_path, "rb") as f:
+                while True:
+                    chunk = f.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            conn.close()
+            data = json.loads(body)
+            if data.get("ok"):
+                return {"ok": True, "saved_to": data.get("saved_to", pc_dest), "size_str": format_size(file_size)}
+        except Exception:
+            pass
+
+    # Fallback to SCP
+    try:
+        dest_clean = pc_dest.replace("\\", "/")
+        r = subprocess.run(["scp", real_path, f"probook:{dest_clean}/"], timeout=120)
+        if r.returncode == 0:
+            return {"ok": True, "saved_to": f"{pc_dest}\\{filename}", "size_str": format_size(file_size)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": False, "error": "Upload failed"}
+
+def pull_pc_file_to_phone(pc_path):
+    ip = get_pc_ip()
+    os.makedirs(PHONE_DOWNLOAD_DIR, exist_ok=True)
+    filename = os.path.basename(pc_path.replace("\\", "/")) or "downloaded_file"
+    dest_file = os.path.join(PHONE_DOWNLOAD_DIR, filename)
+
+    if ensure_stream_server(ip):
+        try:
+            url = f"http://{ip}:{STREAM_PORT}/download?path={urllib.parse.quote(pc_path)}"
+            with urllib.request.urlopen(url, timeout=120) as resp, open(dest_file, "wb") as out:
+                while True:
+                    chunk = resp.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            try:
+                subprocess.Popen(["termux-media-scan", dest_file], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "filename": filename,
+                "saved_to": f"Internal Storage/Download/{filename}",
+                "size_str": format_size(os.path.getsize(dest_file))
+            }
+        except Exception:
+            pass
+
+    # Fallback to SCP
+    try:
+        pc_clean = pc_path.replace("\\", "/")
+        r = subprocess.run(["scp", f"probook:{pc_clean}", dest_file], timeout=120)
+        if r.returncode == 0 and os.path.isfile(dest_file):
+            try:
+                subprocess.Popen(["termux-media-scan", dest_file], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "filename": filename,
+                "saved_to": f"Internal Storage/Download/{filename}",
+                "size_str": format_size(os.path.getsize(dest_file))
+            }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": False, "error": "Failed to pull file from PC"}
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0b0f19">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<title>ProBook Remote Control</title>
+<style>
+  :root {
+    --bg: #0b0f19;
+    --card: #151c2c;
+    --card-border: #232f46;
+    --accent: #3b82f6;
+    --success: #10b981;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 12px;
+    max-width: 520px;
+    margin: 0 auto;
+    padding-bottom: 45px;
+  }
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 16px; margin-bottom: 12px;
+  }
+  .title-wrap h1 { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--success); box-shadow: 0 0 8px var(--success); }
+  .dot.offline { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 16px; padding: 14px; margin-bottom: 12px;
+  }
+  .card-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .ram-bar-bg { width: 100%; height: 10px; background: #0f172a; border-radius: 8px; overflow: hidden; margin: 8px 0; }
+  .ram-bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #8b5cf6); width: 40%; transition: width 0.3s; }
+  .stats-row { display: flex; justify-content: space-between; font-size: 13px; align-items: center; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  button {
+    background: #1e293b; color: var(--text); border: 1px solid #334155;
+    border-radius: 12px; padding: 11px 6px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: transform 0.06s, background 0.12s;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  }
+  button:active { transform: scale(0.95); background: #334155; }
+  button.primary { background: var(--accent); border-color: var(--accent); }
+  button.success { background: var(--success); border-color: var(--success); color: #052e16; font-weight: 700; }
+  button.danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+  button.warn { background: rgba(245,158,11,0.15); border-color: rgba(245,158,11,0.4); color: #fcd34d; }
+  button.sm { padding: 7px 12px; font-size: 12px; flex-direction: row; border-radius: 8px; }
+  .chat-box {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 12px;
+    height: 130px; overflow-y: auto; padding: 10px; margin-bottom: 10px;
+    display: flex; flex-direction: column; gap: 8px; font-size: 14px;
+  }
+  .msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; line-height: 1.35; word-wrap: break-word; }
+  .msg.me { align-self: flex-end; background: var(--accent); color: white; border-bottom-right-radius: 2px; }
+  .msg.pc { align-self: flex-start; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-bottom-left-radius: 2px; }
+  .msg.sys { align-self: center; font-size: 12px; color: var(--muted); background: transparent; }
+  .input-row { display: flex; gap: 8px; margin-bottom: 8px; }
+  input[type="text"], input[type="password"] {
+    flex: 1; background: #0f172a; border: 1px solid #334155; color: white;
+    padding: 11px 12px; border-radius: 12px; font-size: 14px; outline: none; width: 100%;
+  }
+  input:focus { border-color: var(--accent); }
+  textarea {
+    width: 100%; background: #0f172a; border: 1px solid #334155; color: white;
+    padding: 10px 12px; border-radius: 12px; font-size: 13px; font-family: inherit;
+    outline: none; resize: vertical; min-height: 72px; line-height: 1.4;
+  }
+  textarea:focus { border-color: var(--accent); }
+  .touchpad {
+    width: 100%; height: 155px; background: radial-gradient(circle at center, #1e293b 0%, #0f172a 100%);
+    border: 1px solid #334155; border-radius: 14px; margin-bottom: 8px;
+    display: flex; align-items: center; justify-content: center;
+    color: #64748b; font-size: 13px; font-weight: 600; user-select: none; touch-action: none;
+  }
+  .app-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .app-item {
+    display: flex; justify-content: space-between; align-items: center;
+    background: #0f172a; padding: 8px 12px; border-radius: 10px; border: 1px solid #1e293b;
+  }
+  .app-name { font-size: 14px; font-weight: 600; }
+  .app-ram { font-size: 12px; color: var(--muted); margin-left: 6px; }
+  .toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: #1e293b; border: 1px solid var(--accent); color: white;
+    padding: 9px 18px; border-radius: 99px; font-size: 13px; font-weight: 600;
+    box-shadow: 0 8px 20px rgba(0,0,0,0.5); opacity: 0; pointer-events: none; transition: opacity 0.18s;
+    z-index: 999;
+  }
+  .toast.show { opacity: 1; }
+  .ft-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .ft-tab {
+    padding: 10px 8px; border-radius: 10px; background: #0f172a; border: 1px solid #334155;
+    color: var(--muted); font-size: 13px; font-weight: 700; cursor: pointer; text-align: center;
+  }
+  .ft-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chip-row {
+    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 8px; scrollbar-width: none;
+  }
+  .chip-row::-webkit-scrollbar { display: none; }
+  .ft-chip {
+    flex-shrink: 0; padding: 6px 11px; border-radius: 99px; background: #0f172a;
+    border: 1px solid #334155; color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;
+    flex-direction: row;
+  }
+  .ft-chip.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+  .drop-zone {
+    border: 2px dashed #3b82f6; background: rgba(59,130,246,0.08); border-radius: 12px;
+    padding: 14px 10px; text-align: center; cursor: pointer; margin-bottom: 10px;
+    transition: background 0.15s;
+  }
+  .drop-zone:active { background: rgba(59,130,246,0.2); }
+  .file-list {
+    display: flex; flex-direction: column; gap: 6px; max-height: 250px; overflow-y: auto;
+    background: #0b0f19; border: 1px solid #1e293b; border-radius: 12px; padding: 8px;
+  }
+  .file-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: #151c2c; padding: 8px 10px; border-radius: 9px; border: 1px solid #1e293b;
+  }
+  .file-info { flex: 1; min-width: 0; overflow: hidden; }
+  .file-name {
+    font-size: 13px; font-weight: 600; color: #f1f5f9; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .file-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .file-actions { display: flex; gap: 5px; flex-shrink: 0; }
+  .prog-wrap {
+    display: none; background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    padding: 8px 10px; margin-bottom: 10px;
+  }
+  .prog-bar-bg { width: 100%; height: 8px; background: #1e293b; border-radius: 6px; overflow: hidden; margin-top: 6px; }
+  .prog-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #3b82f6); transition: width 0.1s; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div class="title-wrap">
+    <h1><span id="statusDot" class="dot"></span> HP ProBook 440 G7</h1>
+    <div class="sub">PROBOOK\ebbeh • 28ms Direct C# Engine</div>
+  </div>
+  <button class="sm" onclick="loadStatus()">🔄 Refresh</button>
+</div>
+
+<!-- 0. MEDIA & FILE STREAMING -->
+<div class="card" style="background: linear-gradient(135deg, #131b2c, #1e1b4b); border-color: #3b82f6;">
+  <div class="card-title" style="color: #93c5fd; margin-bottom: 6px;">🎬 Media & File Streaming (Port 8888)</div>
+  <div style="font-size: 12px; color: var(--muted); margin-bottom: 10px;">
+    Stream movies, videos, music & access PC drives (C:, D:, E:) without downloading.
+  </div>
+  <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
+    <button class="primary" style="padding: 10px; font-weight: 700;" onclick="openStreamer()">
+      <span>🎬</span>
+      <span>Streamer</span>
+    </button>
+    <button style="padding: 10px;" onclick="openStreamer('D:\\Movies')">
+      <span>🍿</span>
+      <span>Movies</span>
+    </button>
+    <button style="padding: 10px;" onclick="openStreamer('Documents')">
+      <span>📄</span>
+      <span>Documents</span>
+    </button>
+  </div>
+</div>
+
+<!-- 0.5 2-WAY FILE TRANSFER (PHONE ⇄ PC) -->
+<div class="card" style="border-color: #10b981;">
+  <div class="card-title">
+    <span style="color: #6ee7b7;">📂 2-Way File Transfer (Phone ⇄ PC)</span>
+    <span id="ftStatus" style="font-size: 11px; text-transform: none; color: var(--muted);">Ready</span>
+  </div>
+
+  <div class="ft-tabs">
+    <button id="tabPhoneToPC" class="ft-tab active" onclick="switchFtTab('phone2pc')">📱 Phone ➔ 💻 PC</button>
+    <button id="tabPCToPhone" class="ft-tab" onclick="switchFtTab('pc2phone')">💻 PC ➔ 📱 Phone</button>
+  </div>
+
+  <!-- TAB 1: PHONE TO PC -->
+  <div id="panePhoneToPC">
+    <div style="font-size: 11px; color: var(--muted); margin-bottom: 5px; display:flex; justify-content:space-between; align-items:center;">
+      <span>📍 Save to PC Folder:</span>
+      <button class="sm" style="padding: 3px 8px; font-size: 11px;" onclick="openDestOnPC()">📂 Open on PC</button>
+    </div>
+    <div class="chip-row" id="pcDestChips">
+      <button class="ft-chip active" onclick="setPcDest('C:\\Users\\ebbeh\\Downloads', this)">📥 Downloads</button>
+      <button class="ft-chip" onclick="setPcDest('C:\\Users\\ebbeh\\Desktop', this)">🖥️ Desktop</button>
+      <button class="ft-chip" onclick="setPcDest('Documents', this)">📄 Documents</button>
+      <button class="ft-chip" onclick="setPcDest('D:\\Movies', this)">🎬 D:\Movies</button>
+      <button class="ft-chip" onclick="setPcDest('C:\\Users\\ebbeh\\Pictures', this)">🖼️ Pictures</button>
+      <button class="ft-chip" onclick="setPcDest('C:\\Users\\ebbeh\\Music', this)">🎵 Music</button>
+    </div>
+    <div class="input-row" style="margin-bottom: 10px;">
+      <input type="text" id="pcDestInput" value="C:\Users\ebbeh\Downloads" placeholder="PC Destination Folder..." style="font-size: 12px; padding: 8px 10px;">
+    </div>
+
+    <input type="file" id="phoneFilePicker" multiple style="display:none" onchange="uploadPickedFiles(this.files)">
+    <div class="drop-zone" onclick="document.getElementById('phoneFilePicker').click()">
+      <div style="font-size: 20px; margin-bottom: 4px;">📤</div>
+      <div style="font-size: 13px; font-weight: 700; color: #93c5fd;">Tap to Pick Files / Photos / Videos from Phone</div>
+      <div style="font-size: 11px; color: var(--muted); margin-top: 2px;">Supports multiple files of any size with live progress</div>
+    </div>
+
+    <div id="uploadProgWrap" class="prog-wrap">
+      <div style="display:flex; justify-content:space-between; font-size:12px;">
+        <span id="uploadProgName" style="font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:72%;">Uploading...</span>
+        <span id="uploadProgPct" style="color:#6ee7b7; font-weight:700;">0%</span>
+      </div>
+      <div class="prog-bar-bg"><div id="uploadProgBar" class="prog-bar-fill"></div></div>
+    </div>
+
+    <div style="font-size: 11px; color: var(--muted); margin-bottom: 6px; display:flex; justify-content:space-between; align-items:center;">
+      <span>📱 Or Quick-Send from Phone Storage:</span>
+      <span id="phoneCurPath" style="color:#93c5fd; font-weight:600;">Download</span>
+    </div>
+    <div class="chip-row">
+      <button class="ft-chip" onclick="loadPhoneFiles('Download')">📥 Download</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Camera')">📷 Camera</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Pictures')">🖼️ Pictures</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Documents')">📄 Docs</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Movies')">🎬 Movies</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Music')">🎵 Music</button>
+      <button class="ft-chip" onclick="loadPhoneFiles('Root')">📁 All Storage</button>
+    </div>
+    <div id="phoneFileList" class="file-list">
+      <div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">Tap a Phone folder above to list files</div>
+    </div>
+  </div>
+
+  <!-- TAB 2: PC TO PHONE -->
+  <div id="panePCToPhone" style="display:none;">
+    <div class="chip-row">
+      <button class="ft-chip" onclick="loadPCFiles('C:\\Users\\ebbeh\\Downloads')">📥 Downloads</button>
+      <button class="ft-chip" onclick="loadPCFiles('C:\\Users\\ebbeh\\Desktop')">🖥️ Desktop</button>
+      <button class="ft-chip" onclick="loadPCFiles('Documents')">📄 Documents</button>
+      <button class="ft-chip" onclick="loadPCFiles('D:\\Movies')">🎬 D:\Movies</button>
+      <button class="ft-chip" onclick="loadPCFiles('C:\\Users\\ebbeh\\Pictures')">🖼️ Pictures</button>
+      <button class="ft-chip" onclick="loadPCFiles('D:\\')">💾 Drive D:</button>
+      <button class="ft-chip" onclick="loadPCFiles('C:\\')">💽 Drive C:</button>
+    </div>
+
+    <div class="input-row" style="margin-bottom: 8px;">
+      <input type="text" id="pcSearchInput" placeholder="Search files in current PC folder..." style="font-size:12px; padding:8px 10px;" onkeydown="if(event.key==='Enter')searchPCFiles()">
+      <button class="sm primary" onclick="searchPCFiles()">🔍 Find</button>
+      <button class="sm" id="btnPcUp" onclick="goPcUp()" title="Up Folder">⬆️</button>
+    </div>
+
+    <div id="pcCurPathBar" style="font-size:11px; color:#93c5fd; margin-bottom:6px; word-break:break-all; font-weight:600;">
+      💻 C:\Users\ebbeh\Downloads
+    </div>
+
+    <div id="pcFileList" class="file-list">
+      <div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">Loading PC files...</div>
+    </div>
+  </div>
+</div>
+
+<!-- 1. SECURITY, STEALTH & SCREEN -->
+<div class="card">
+  <div class="card-title">
+    <span>🔓 Security & Stealth Control</span>
+    <span id="stealthBadge" style="font-size:11px; text-transform:none; color:var(--muted);">Normal Mode</span>
+  </div>
+  <div class="input-row">
+    <input type="password" id="pinInput" placeholder="Enter PC PIN / Passcode..." onkeydown="if(event.key==='Enter')unlockPC()">
+    <button class="sm success" onclick="unlockPC()">🔓 Unlock PC</button>
+  </div>
+  <div class="grid-4">
+    <button class="warn" onclick="act('lock')">🔒 Lock</button>
+    <button onclick="act('wake')">☀️ Wake</button>
+    <button onclick="act('screen_off')">🖥️ Off</button>
+    <button id="btnStealth" style="border-color:#8b5cf6; color:#c4b5fd;" onclick="toggleStealthMode()">🕵️ Stealth</button>
+  </div>
+</div>
+
+<!-- 1.5 LIVE DESKTOP & WEBCAM PEEK -->
+<div class="card" style="border-color:#3b82f6;">
+  <div class="card-title">
+    <span>🖥️ Live Desktop & Webcam Peek</span>
+    <span id="peekTime" style="font-size:11px; text-transform:none; color:var(--muted)"></span>
+  </div>
+  <div id="peekView" style="position:relative; width:100%; border-radius:12px; overflow:hidden; background:#000; min-height:165px; display:flex; align-items:center; justify-content:center; cursor:pointer;" onclick="togglePeekFullscreen()">
+    <img id="peekImg" src="" style="width:100%; height:auto; display:none; border-radius:12px;" alt="PC Screen">
+    <div id="peekPlaceholder" style="color:var(--muted); font-size:12px; text-align:center; padding:20px;">
+      Tap "📸 Screen" or "📷 Webcam" below to view
+    </div>
+  </div>
+  <div class="grid-4" style="margin-top:8px;">
+    <button class="primary" style="padding:9px 4px;" onclick="fetchPeek()">📸 Screen</button>
+    <button id="btnLiveRemote" style="padding:9px 4px;" onclick="toggleLiveRemote()">🔴 Live</button>
+    <button style="padding:9px 4px; border-color:#f59e0b; color:#fcd34d;" onclick="fetchWebcamPeek()">📷 Webcam</button>
+    <button class="success" style="padding:9px 4px;" onclick="savePeekToGallery()">💾 Save</button>
+  </div>
+</div>
+
+<!-- 1.8 REMOTE DOWNLOADER (PC-DL) & URL LAUNCHER -->
+<div class="card" style="border-color:#8b5cf6;">
+  <div class="card-title">
+    <span style="color:#c4b5fd;">🚀 Remote PC Downloader & URL Launcher</span>
+    <span id="dlMeta" style="font-size:11px; text-transform:none; color:var(--muted)">yt-dlp & Aria2 16x</span>
+  </div>
+  <div class="input-row">
+    <input type="text" id="remoteUrlInput" placeholder="Paste YouTube, Video, File, or Web URL..." style="font-size:12px;">
+    <button class="sm" onclick="pasteToUrlInput()" title="Paste from Phone Clipboard">📋</button>
+  </div>
+  <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px;">
+    <button class="sm primary" style="padding:9px; justify-content:center;" onclick="launchUrlOnPC('browser')">🌐 Open in PC Browser</button>
+    <button class="sm" style="padding:9px; justify-content:center; border-color:#f59e0b; color:#fcd34d;" onclick="launchUrlOnPC('vlc')">🍿 Stream in PC VLC</button>
+  </div>
+  <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">⚡ Queue Background Download on PC (saves to PC Downloads):</div>
+  <div class="grid-3" style="margin-bottom:8px;">
+    <button class="success" style="padding:9px 4px;" onclick="startRemoteDL('video')">🎬 Best MP4</button>
+    <button style="padding:9px 4px; border-color:#3b82f6; color:#93c5fd;" onclick="startRemoteDL('audio')">🎵 Best MP3</button>
+    <button style="padding:9px 4px; border-color:#10b981; color:#6ee7b7;" onclick="startRemoteDL('file')">⚡ Aria2 16x</button>
+  </div>
+  <div style="display:grid; grid-template-columns:2fr 1fr; gap:8px;">
+    <button class="sm" style="justify-content:center;" onclick="checkRemoteDLStatus()">📊 View Active Download Status</button>
+    <button class="sm danger" style="justify-content:center;" onclick="stopRemoteDL()">🛑 Stop All</button>
+  </div>
+  <pre id="dlStatusBox" style="display:none; margin-top:8px; background:#090d16; border:1px solid #1e293b; border-radius:10px; padding:10px; font-size:11px; color:#a7f3d0; overflow-x:auto; white-space:pre-wrap; max-height:180px;"></pre>
+</div>
+
+<!-- 2. WIRELESS TOUCHPAD & MOUSE -->
+<div class="card">
+  <div class="card-title">🖱️ Real-Time Wireless Touchpad</div>
+  <div class="touchpad" id="touchpad">👆 Drag to Move Cursor • Tap to Click</div>
+  <div class="grid-4">
+    <button onclick="act('mouse_lclick')">🖱️ Left</button>
+    <button onclick="act('mouse_rclick')">🖱️ Right</button>
+    <button onclick="act('scroll_up')">▲ Scroll Up</button>
+    <button onclick="act('scroll_down')">▼ Scroll Dn</button>
+  </div>
+</div>
+
+<!-- 3. VLC & MEDIA CONTROLLER -->
+<div class="card">
+  <div class="card-title">🎵 Volume & Media Remote</div>
+  <div class="grid-3" style="margin-bottom:8px;">
+    <button onclick="act('vol_down')">🔉 Vol -</button>
+    <button onclick="act('vol_mute')">🔇 Mute</button>
+    <button onclick="act('vol_up')">🔊 Vol +</button>
+  </div>
+  <div class="grid-3" style="margin-bottom:8px;">
+    <button onclick="act('media_prev')">⏮️ Prev</button>
+    <button class="primary" onclick="act('media_play')">⏯️ Play/Pause</button>
+    <button onclick="act('media_next')">⏭️ Next</button>
+  </div>
+  <div class="grid-4">
+    <button onclick="act('seek_back')">⏪ -10s</button>
+    <button onclick="act('seek_fwd')">⏩ +10s</button>
+    <button onclick="act('fullscreen')">⛶ Fullscr</button>
+    <button onclick="act('subtitles')">💬 Subs (V)</button>
+  </div>
+</div>
+
+<!-- 4. UNIFIED KEYBOARD & NAVIGATION -->
+<div class="card">
+  <div class="card-title">⌨️ Keyboard & Navigation</div>
+  <div class="input-row">
+    <input type="text" id="typeInput" placeholder="Type text or numbers onto PC..." onkeydown="if(event.key==='Enter')sendKeysToPC()">
+    <button class="sm primary" onclick="sendKeysToPC()">⌨️ Send</button>
+  </div>
+  <div class="grid-3" style="margin-bottom:8px;">
+    <button onclick="act('key_esc')">Esc</button>
+    <button onclick="act('key_up')">⬆️ Up</button>
+    <button onclick="act('key_bs')">⌫ Backsp</button>
+    <button onclick="act('key_left')">⬅️ Left</button>
+    <button class="primary" onclick="act('key_enter')">↵ Enter</button>
+    <button onclick="act('key_right')">➡️ Right</button>
+    <button onclick="act('key_tab')">⇥ Tab</button>
+    <button onclick="act('key_down')">⬇️ Down</button>
+    <button onclick="act('key_space')">␣ Spacebar</button>
+  </div>
+  <div class="grid-3">
+    <button onclick="act('alt_tab')">🔄 Alt+Tab</button>
+    <button onclick="act('win_d')">🖥️ Desktop</button>
+    <button class="danger" onclick="act('alt_f4')">✖ Alt+F4</button>
+  </div>
+</div>
+
+<!-- 4.5 CLIPBOARD SHARING & SYNC -->
+<div class="card" style="border-color: #2563eb;">
+  <div class="card-title">
+    <span>📋 Clipboard Sharing & Sync</span>
+    <span id="clipMeta" style="font-size:11px; text-transform:none; color:var(--muted)">Ready</span>
+  </div>
+  <div style="margin-bottom: 8px;">
+    <textarea id="clipText" placeholder="Type, paste, or fetch text to share between Phone & PC..." rows="3" oninput="updateClipMeta()"></textarea>
+  </div>
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
+    <button class="primary" style="padding: 10px 8px; font-weight: 700;" onclick="syncPhoneToPC()">
+      <span>⚡ Phone ➔ PC</span>
+      <span style="font-size: 10px; font-weight: normal; opacity: 0.85;">Sync Phone Clipboard</span>
+    </button>
+    <button class="success" style="padding: 10px 8px; font-weight: 700;" onclick="syncPCToPhone()">
+      <span>⚡ PC ➔ Phone</span>
+      <span style="font-size: 10px; font-weight: normal; opacity: 0.85;">Pull to Phone Clipboard</span>
+    </button>
+  </div>
+  <div class="grid-4">
+    <button onclick="pushClipToPC()">📤 Push</button>
+    <button onclick="pullClipFromPC()">📥 Pull</button>
+    <button class="warn" onclick="pasteOnPC()">📋 Paste</button>
+    <button onclick="clearClip()">🧹 Clear</button>
+  </div>
+</div>
+
+<!-- 5. 2-WAY CHAT & LOUDSPEAKER -->
+<div class="card">
+  <div class="card-title">💬 2-Way PC Chat & Loudspeaker</div>
+  <div class="chat-box" id="chatBox">
+    <div class="msg sys">Chat back-and-forth with your PC or speak through PC speakers</div>
+  </div>
+  <div class="input-row">
+    <input type="text" id="chatInput" placeholder="Message..." onkeydown="if(event.key==='Enter')sendChat('chat')">
+  </div>
+  <div class="grid-3">
+    <button class="primary" onclick="sendChat('chat')">💬 2-Way Chat</button>
+    <button onclick="sendChat('say')">🔊 Speak Out</button>
+    <button onclick="sendChat('popup')">📢 Alert Box</button>
+  </div>
+</div>
+
+<!-- 6. BRIGHTNESS & QUICK ACTIONS -->
+<div class="card">
+  <div class="card-title">🔆 Brightness & Quick Launch</div>
+  <div class="grid-4" style="margin-bottom:8px;">
+    <button onclick="act('bright_20')">🔅 20%</button>
+    <button onclick="act('bright_50')">🔆 50%</button>
+    <button onclick="act('bright_80')">☀️ 80%</button>
+    <button onclick="act('bright_100')">☀️ 100%</button>
+  </div>
+  <div class="grid-4">
+    <button onclick="act('open_wifi')">📶 Wi-Fi</button>
+    <button onclick="act('open_qs')">🎛️ Panel</button>
+    <button onclick="act('open_notepad')">📝 Notepad</button>
+    <button onclick="act('open_explorer')">📁 Files</button>
+  </div>
+</div>
+
+<!-- 7. STORAGE DRIVES, RAM, ACTIVE APPS & POWER -->
+<div class="card">
+  <div class="card-title">
+    <span>⚡ Storage Drives, RAM & Active Apps</span>
+    <span id="pwrBadge">⚡ AC Power</span>
+  </div>
+  <div id="drivesBox" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:8px; margin-bottom:10px;"></div>
+  <div class="stats-row">
+    <span id="ramText">Loading RAM...</span>
+    <button class="sm primary" onclick="act('boost_ram')">🚀 Boost RAM</button>
+  </div>
+  <div class="ram-bar-bg"><div id="ramBar" class="ram-bar-fill"></div></div>
+  <div class="app-list" id="appList" style="margin-top:10px;margin-bottom:12px;"></div>
+  <div class="grid-3">
+    <button onclick="if(confirm('Put PC to Sleep?'))act('sleep')">🌙 Sleep</button>
+    <button class="warn" onclick="if(confirm('Restart PC?'))act('restart')">🔄 Restart</button>
+    <button class="danger" onclick="if(confirm('Shut down PC?'))act('shutdown')">🛑 Shut Down</button>
+  </div>
+</div>
+
+<div id="toast" class="toast">Done</div>
+
+<script>
+// Unregister any old caching service workers
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then(regs => regs.forEach(r => r.unregister()));
+}
+
+const savedPin = localStorage.getItem('pc_pin');
+if (savedPin) document.getElementById('pinInput').value = savedPin;
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function addMsg(text, who) {
+  const box = document.getElementById('chatBox');
+  const d = document.createElement('div');
+  d.className = 'msg ' + who;
+  d.textContent = text;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadDrives() {
+  try {
+    const r = await fetch('/api/pc_drives');
+    const d = await r.json();
+    if (!d.ok || !Array.isArray(d.drives)) return;
+    const box = document.getElementById('drivesBox');
+    box.innerHTML = d.drives.map(drv => {
+      const pct = drv.total > 0 ? Math.round((drv.used / drv.total) * 100) : 0;
+      const barColor = pct > 88 ? '#ef4444' : pct > 75 ? '#f59e0b' : '#10b981';
+      return `<div style="background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:8px 10px; cursor:pointer;" onclick="jumpToDrive('${drv.drive}\\\\')">
+        <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700;">
+          <span>💾 Drive ${drv.drive}</span>
+          <span style="color:var(--muted); font-weight:600;">${pct}%</span>
+        </div>
+        <div style="width:100%; height:6px; background:#1e293b; border-radius:4px; overflow:hidden; margin:5px 0;">
+          <div style="height:100%; width:${pct}%; background:${barColor};"></div>
+        </div>
+        <div style="font-size:10px; color:var(--muted);">${drv.free_str} free of ${drv.total_str}</div>
+      </div>`;
+    }).join('');
+  } catch (e) {}
+}
+
+function jumpToDrive(drivePath) {
+  switchFtTab('pc2phone');
+  loadPCFiles(drivePath);
+  document.getElementById('tabPCToPhone').scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+
+async function loadStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'Offline');
+    document.getElementById('statusDot').className = 'dot';
+    const used = (d.total_gb - d.free_gb).toFixed(2);
+    const pct = Math.round((used / d.total_gb) * 100);
+    document.getElementById('ramText').textContent = `RAM: ${used} / ${d.total_gb} GB (${d.free_gb} GB Free)`;
+    document.getElementById('ramBar').style.width = pct + '%';
+    document.getElementById('pwrBadge').textContent = d.charging ? '⚡ AC Power' : `🔋 ${d.battery}%`;
+
+    const list = document.getElementById('appList');
+    list.innerHTML = '';
+    (d.apps || []).forEach(app => {
+      const row = document.createElement('div');
+      row.className = 'app-item';
+      row.innerHTML = `<div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><span class="app-name">${app.Name}</span><span class="app-ram">${app.MB} MB</span></div>
+        <div style="display:flex; gap:5px; flex-shrink:0;">
+          <button class="sm primary" style="padding:5px 9px;" onclick="focusApp('${app.Name}')" title="Bring Window to Front">🎯 Focus</button>
+          <button class="sm danger" style="padding:5px 9px;" onclick="killApp('${app.Name}')">✖</button>
+        </div>`;
+      list.appendChild(row);
+    });
+  } catch (e) {
+    document.getElementById('statusDot').className = 'dot offline';
+    document.getElementById('ramText').textContent = 'PC Unreachable - Check Hotspot / Tailscale';
+  }
+}
+
+async function focusApp(name) {
+  toast('🎯 Focusing ' + name + '...');
+  const r = await fetch('/api/focus_app?name=' + encodeURIComponent(name));
+  const d = await r.json();
+  toast(d.msg || ('Brought ' + name + ' to front'));
+}
+
+let stealthActive = false;
+async function toggleStealthMode() {
+  stealthActive = !stealthActive;
+  const btn = document.getElementById('btnStealth');
+  const badge = document.getElementById('stealthBadge');
+  toast(stealthActive ? '🕵️ Activating Stealth Blackout...' : '☀️ Restoring Normal Display...');
+  const r = await fetch('/api/stealth?mode=' + (stealthActive ? 'on' : 'off'));
+  const d = await r.json();
+  if (stealthActive) {
+    btn.style.background = '#7c3aed';
+    btn.style.color = '#fff';
+    btn.innerText = '☀️ Exit Stealth';
+    badge.innerText = '🕵️ Stealth Active (Screen Off & Muted)';
+    badge.style.color = '#c4b5fd';
+  } else {
+    btn.style.background = '';
+    btn.style.color = '#c4b5fd';
+    btn.innerText = '🕵️ Stealth';
+    badge.innerText = 'Normal Mode';
+    badge.style.color = 'var(--muted)';
+  }
+  toast(d.msg || 'Done');
+}
+
+async function act(action) {
+  const r = await fetch('/api/act?a=' + encodeURIComponent(action));
+  const d = await r.json();
+  toast(d.msg || 'Done');
+  if (action === 'boost_ram') setTimeout(loadStatus, 400);
+}
+
+async function openStreamer(path) {
+  try {
+    const r = await fetch('/api/streamer_url' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    const d = await r.json();
+    if (d.url) {
+      window.open(d.url, '_blank');
+    }
+  } catch(e) {
+    toast('Error opening streamer: ' + e.message);
+  }
+}
+
+let liveRemoteTimer = null;
+let lastPeekKind = 'screen';
+
+async function fetchPeek() {
+  lastPeekKind = 'screen';
+  try {
+    const r = await fetch('/api/streamer_url?path=screen');
+    const d = await r.json();
+    const img = document.getElementById('peekImg');
+    const holder = document.getElementById('peekPlaceholder');
+    const timeLbl = document.getElementById('peekTime');
+    img.src = `${d.url}?t=${Date.now()}`;
+    img.onload = () => {
+      img.style.display = 'block';
+      holder.style.display = 'none';
+      timeLbl.innerText = '🖥️ ' + new Date().toLocaleTimeString();
+    };
+  } catch(e) {
+    toast('Error capturing screen');
+  }
+}
+
+async function fetchWebcamPeek() {
+  if (liveRemoteTimer) toggleLiveRemote();
+  lastPeekKind = 'webcam';
+  const timeLbl = document.getElementById('peekTime');
+  timeLbl.innerText = '📷 Capturing Webcam...';
+  toast('📷 Taking silent webcam snapshot...');
+  const img = document.getElementById('peekImg');
+  const holder = document.getElementById('peekPlaceholder');
+  try {
+    const r = await fetch(`/api/webcam_peek?t=${Date.now()}`);
+    const d = await r.json();
+    if (!d.ok) {
+      timeLbl.innerText = d.error || 'Webcam unavailable';
+      toast(d.error || '❌ Could not access PC webcam');
+      return;
+    }
+    img.src = d.url.startsWith('data:') ? d.url : (d.url + '&t=' + Date.now());
+    img.onload = () => {
+      img.style.display = 'block';
+      holder.style.display = 'none';
+      timeLbl.innerText = `📷 ${d.cam || 'Webcam'} • ` + new Date().toLocaleTimeString();
+      toast('📷 Webcam Snapshot Captured!');
+    };
+  } catch (e) {
+    timeLbl.innerText = 'Connection error';
+    toast('❌ Error reaching PC Remote server');
+  }
+}
+
+async function savePeekToGallery() {
+  const img = document.getElementById('peekImg');
+  toast('💾 Saving to Phone Gallery...');
+  try {
+    let r;
+    if (img && img.src && img.src.startsWith('data:image/')) {
+      r = await fetch('/api/save_peek', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({kind: lastPeekKind, data_uri: img.src})
+      });
+    } else {
+      r = await fetch('/api/save_peek?kind=' + encodeURIComponent(lastPeekKind));
+    }
+    const d = await r.json();
+    if (d.ok) {
+      toast(`✅ Saved to Gallery: ${d.filename}`);
+      document.getElementById('peekTime').innerText = `💾 Saved ${d.filename}`;
+    } else {
+      toast('❌ ' + (d.error || 'Failed to save'));
+    }
+  } catch (e) {
+    toast('❌ Error saving snapshot');
+  }
+}
+
+function toggleLiveRemote() {
+  const btn = document.getElementById('btnLiveRemote');
+  if (liveRemoteTimer) {
+    clearInterval(liveRemoteTimer);
+    liveRemoteTimer = null;
+    btn.innerText = '🔴 Live (1.5s)';
+    toast('Stopped Live Peek');
+  } else {
+    fetchPeek();
+    liveRemoteTimer = setInterval(fetchPeek, 1500);
+    btn.innerText = '⏹ Stop Live';
+    toast('Live Screen Peek Active');
+  }
+}
+
+function togglePeekFullscreen() {
+  const img = document.getElementById('peekImg');
+  if (img.src && img.style.display !== 'none') {
+    window.open(img.src, '_blank');
+  }
+}
+
+async function pasteToUrlInput() {
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      const t = await navigator.clipboard.readText();
+      if (t) { document.getElementById('remoteUrlInput').value = t.trim(); return; }
+    }
+  } catch (e) {}
+  try {
+    const r = await fetch('/api/phone_clip_get');
+    const d = await r.json();
+    if (d.ok && d.text) document.getElementById('remoteUrlInput').value = d.text.trim();
+  } catch (e) {}
+}
+
+async function launchUrlOnPC(target) {
+  const url = document.getElementById('remoteUrlInput').value.trim();
+  if (!url) { toast('Paste or enter a URL first!'); return; }
+  toast(target === 'vlc' ? '🍿 Opening in PC VLC...' : '🌐 Opening in PC Browser...');
+  const r = await fetch(`/api/launch_url?target=${encodeURIComponent(target)}&url=${encodeURIComponent(url)}`);
+  const d = await r.json();
+  toast(d.msg || 'Launched on PC!');
+}
+
+async function startRemoteDL(mode) {
+  const url = document.getElementById('remoteUrlInput').value.trim();
+  if (!url) { toast('Paste a YouTube or File URL first!'); return; }
+  const meta = document.getElementById('dlMeta');
+  meta.textContent = `Queuing ${mode.toUpperCase()}...`;
+  toast(`🚀 Queuing ${mode.toUpperCase()} download on PC...`);
+  const r = await fetch(`/api/remote_dl?action=start&mode=${encodeURIComponent(mode)}&url=${encodeURIComponent(url)}`);
+  const d = await r.json();
+  meta.textContent = d.ok ? `Active (${mode})` : 'Error';
+  toast(d.msg || 'Queued on PC!');
+  setTimeout(checkRemoteDLStatus, 1200);
+}
+
+async function checkRemoteDLStatus() {
+  const box = document.getElementById('dlStatusBox');
+  box.style.display = 'block';
+  box.textContent = '⏳ Fetching live PC download status...';
+  try {
+    const r = await fetch('/api/remote_dl?action=status');
+    const d = await r.json();
+    box.textContent = d.output || 'No active downloads.';
+  } catch (e) {
+    box.textContent = 'Error checking status: ' + e.message;
+  }
+}
+
+async function stopRemoteDL() {
+  toast('🛑 Stopping all PC downloads...');
+  const r = await fetch('/api/remote_dl?action=kill');
+  const d = await r.json();
+  toast(d.msg || 'Stopped all PC downloads');
+  setTimeout(checkRemoteDLStatus, 600);
+}
+
+async function unlockPC() {
+  const pin = document.getElementById('pinInput').value.trim();
+  if (!pin) { toast('Enter your PIN first!'); return; }
+  localStorage.setItem('pc_pin', pin);
+  toast('🔓 Unlocking PC...');
+  const r = await fetch('/api/unlock?pin=' + encodeURIComponent(pin));
+  const d = await r.json();
+  toast(d.msg || 'Unlock Sent!');
+}
+
+async function sendKeysToPC() {
+  const inp = document.getElementById('typeInput');
+  const text = inp.value;
+  if (!text) return;
+  inp.value = '';
+  await fetch('/api/type?text=' + encodeURIComponent(text));
+  toast('⌨️ Sent to PC');
+}
+
+function updateClipMeta() {
+  const t = document.getElementById('clipText').value;
+  const meta = document.getElementById('clipMeta');
+  if (!t) {
+    meta.textContent = 'Empty';
+  } else {
+    meta.textContent = `${t.length} chars`;
+  }
+}
+
+async function pushClipToPC() {
+  const text = document.getElementById('clipText').value;
+  if (!text) { toast('Enter or paste text first!'); return; }
+  toast('📤 Sending to PC...');
+  try {
+    const r = await fetch('/api/clip', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: text})
+    });
+    const d = await r.json();
+    toast(d.msg || 'Copied to PC Clipboard!');
+    document.getElementById('clipMeta').textContent = `Copied to PC (${text.length} chars)`;
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function pullClipFromPC() {
+  toast('📥 Fetching from PC...');
+  try {
+    const r = await fetch('/api/clip_get');
+    const d = await r.json();
+    if (d.ok) {
+      const t = d.text || '';
+      document.getElementById('clipText').value = t;
+      updateClipMeta();
+      toast(`📥 Pulled from PC (${t.length} chars)`);
+    } else {
+      toast('Failed to get PC clipboard');
+    }
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function pasteOnPC() {
+  try {
+    const r = await fetch('/api/paste');
+    const d = await r.json();
+    toast(d.msg || '📋 Pasted on PC!');
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function syncPhoneToPC() {
+  toast('⚡ Syncing Phone ➔ PC...');
+  let text = '';
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      text = await navigator.clipboard.readText();
+    }
+  } catch (e) {}
+  if (!text) {
+    try {
+      const r = await fetch('/api/phone_clip_get');
+      const d = await r.json();
+      if (d.ok && d.text) text = d.text;
+    } catch (e) {}
+  }
+  if (!text) {
+    text = document.getElementById('clipText').value;
+  }
+  if (!text) {
+    toast('Phone clipboard is empty!');
+    return;
+  }
+  document.getElementById('clipText').value = text;
+  updateClipMeta();
+  try {
+    const r = await fetch('/api/clip', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: text})
+    });
+    const d = await r.json();
+    toast('⚡ Phone clipboard synced to PC!');
+    document.getElementById('clipMeta').textContent = `Synced to PC (${text.length} chars)`;
+  } catch (e) {
+    toast('Error syncing to PC: ' + e.message);
+  }
+}
+
+async function syncPCToPhone() {
+  toast('⚡ Pulling PC ➔ Phone...');
+  try {
+    const r = await fetch('/api/sync_from_pc');
+    const d = await r.json();
+    const text = d.text || '';
+    document.getElementById('clipText').value = text;
+    updateClipMeta();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); } catch (e) {}
+    }
+    toast('⚡ PC clipboard copied to Phone!');
+    document.getElementById('clipMeta').textContent = `Copied to Phone (${text.length} chars)`;
+  } catch (e) {
+    toast('Error syncing from PC: ' + e.message);
+  }
+}
+
+function clearClip() {
+  document.getElementById('clipText').value = '';
+  updateClipMeta();
+  toast('Cleared');
+}
+
+async function killApp(name) {
+  await fetch('/api/kill?name=' + encodeURIComponent(name));
+  toast('Closed ' + name);
+  setTimeout(loadStatus, 300);
+}
+
+async function sendChat(mode) {
+  const inp = document.getElementById('chatInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  addMsg((mode === 'say' ? '🔊 ' : mode === 'popup' ? '📢 ' : '') + text, 'me');
+  if (mode === 'chat') addMsg('⏳ Waiting for PC reply...', 'sys');
+  const r = await fetch(`/api/chat?mode=${encodeURIComponent(mode)}&text=${encodeURIComponent(text)}`);
+  const d = await r.json();
+  if (mode === 'chat') {
+    const sysMsgs = document.querySelectorAll('.msg.sys');
+    if (sysMsgs.length > 1) sysMsgs[sysMsgs.length - 1].remove();
+    if (d.reply) addMsg('💻 ' + d.reply, 'pc');
+    else addMsg('(No reply / Closed)', 'sys');
+  } else {
+    toast(d.msg || 'Sent!');
+  }
+}
+
+// High-speed 30ms Touchpad logic
+const pad = document.getElementById('touchpad');
+let lastX = null, lastY = null, moved = false, accX = 0, accY = 0, busyMove = false;
+
+async function flushMove() {
+  if (busyMove || (accX === 0 && accY === 0)) return;
+  busyMove = true;
+  const mx = accX, my = accY;
+  accX = 0; accY = 0;
+  try {
+    await fetch(`/api/mouse?dx=${mx}&dy=${my}`);
+  } catch (e) {}
+  busyMove = false;
+  if (accX !== 0 || accY !== 0) flushMove();
+}
+
+pad.addEventListener('touchstart', e => {
+  const t = e.touches[0];
+  lastX = t.clientX; lastY = t.clientY; moved = false;
+}, {passive: true});
+
+pad.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  const dx = Math.round((t.clientX - lastX) * 2.4);
+  const dy = Math.round((t.clientY - lastY) * 2.4);
+  lastX = t.clientX; lastY = t.clientY;
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1) moved = true;
+  accX += dx; accY += dy;
+  flushMove();
+}, {passive: false});
+
+pad.addEventListener('touchend', () => {
+  flushMove();
+  if (!moved) act('mouse_lclick');
+});
+
+// ================= 2-WAY FILE TRANSFER HUB LOGIC =================
+let curPcBrowsePath = 'C:\\Users\\ebbeh\\Downloads';
+let curPcParentPath = 'C:\\Users\\ebbeh';
+
+function escHtml(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function escJs(s) {
+  return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function switchFtTab(tab) {
+  const isPhone2PC = (tab === 'phone2pc');
+  document.getElementById('tabPhoneToPC').className = 'ft-tab' + (isPhone2PC ? ' active' : '');
+  document.getElementById('tabPCToPhone').className = 'ft-tab' + (!isPhone2PC ? ' active' : '');
+  document.getElementById('panePhoneToPC').style.display = isPhone2PC ? 'block' : 'none';
+  document.getElementById('panePCToPhone').style.display = !isPhone2PC ? 'block' : 'none';
+  if (!isPhone2PC) {
+    loadPCFiles(curPcBrowsePath);
+  } else {
+    loadPhoneFiles('Download');
+  }
+}
+
+function setPcDest(path, btnEl) {
+  document.getElementById('pcDestInput').value = path;
+  document.querySelectorAll('#pcDestChips .ft-chip').forEach(b => b.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+}
+
+async function openDestOnPC() {
+  const dest = document.getElementById('pcDestInput').value.trim() || 'C:\\Users\\ebbeh\\Downloads';
+  toast('📂 Opening folder on PC...');
+  const r = await fetch('/api/open_pc_path?path=' + encodeURIComponent(dest));
+  const d = await r.json();
+  toast(d.msg || 'Opened on PC!');
+}
+
+async function openFileOnPC(path) {
+  toast('💻 Opening on PC screen...');
+  const r = await fetch('/api/open_pc_path?path=' + encodeURIComponent(path));
+  const d = await r.json();
+  toast(d.msg || 'Opened on PC!');
+}
+
+function uploadPickedFiles(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const files = Array.from(fileList);
+  const dest = document.getElementById('pcDestInput').value.trim() || 'C:\\Users\\ebbeh\\Downloads';
+  const wrap = document.getElementById('uploadProgWrap');
+  const nameEl = document.getElementById('uploadProgName');
+  const pctEl = document.getElementById('uploadProgPct');
+  const barEl = document.getElementById('uploadProgBar');
+  const statusEl = document.getElementById('ftStatus');
+
+  wrap.style.display = 'block';
+  let idx = 0;
+
+  function next() {
+    if (idx >= files.length) {
+      nameEl.textContent = `✓ Sent ${files.length} file(s) to PC!`;
+      pctEl.textContent = '100%';
+      barEl.style.width = '100%';
+      statusEl.textContent = `Sent ${files.length} file(s)`;
+      toast(`✅ Uploaded ${files.length} file(s) to PC!`);
+      document.getElementById('phoneFilePicker').value = '';
+      setTimeout(() => { wrap.style.display = 'none'; }, 3500);
+      return;
+    }
+    const f = files[idx];
+    nameEl.textContent = `[${idx + 1}/${files.length}] ${f.name}`;
+    pctEl.textContent = '0%';
+    barEl.style.width = '0%';
+    statusEl.textContent = `Uploading ${idx + 1}/${files.length}...`;
+
+    const xhr = new XMLHttpRequest();
+    const url = `/api/upload_file?path=${encodeURIComponent(dest)}&filename=${encodeURIComponent(f.name)}`;
+    xhr.open('POST', url, true);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        pctEl.textContent = pct + '%';
+        barEl.style.width = pct + '%';
+      }
+    };
+    xhr.onload = () => {
+      idx++;
+      next();
+    };
+    xhr.onerror = () => {
+      toast('❌ Error uploading ' + f.name);
+      idx++;
+      next();
+    };
+    xhr.send(f);
+  }
+  next();
+}
+
+async function loadPhoneFiles(dir) {
+  const box = document.getElementById('phoneFileList');
+  box.innerHTML = '<div style="text-align:center; color:var(--muted); font-size:12px; padding:12px;">Loading phone files...</div>';
+  try {
+    const r = await fetch('/api/phone_browse?dir=' + encodeURIComponent(dir || 'Download'));
+    const d = await r.json();
+    if (!d.ok) {
+      box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:12px;">${escHtml(d.error)}</div>`;
+      return;
+    }
+    document.getElementById('phoneCurPath').textContent = d.display_path || dir;
+    let html = '';
+    if (d.parent_path) {
+      html += `<div class="file-row" style="cursor:pointer; background:#1e293b;" onclick="loadPhoneFiles('${escJs(d.parent_path)}')">
+        <div class="file-info"><div class="file-name">⬆️ .. (Parent Folder)</div></div>
+      </div>`;
+    }
+    (d.folders || []).forEach(fld => {
+      html += `<div class="file-row" style="cursor:pointer;" onclick="loadPhoneFiles('${escJs(fld.path)}')">
+        <div class="file-info"><div class="file-name">📁 ${escHtml(fld.name)}</div></div>
+        <div class="file-actions"><span style="font-size:11px; color:var(--muted);">Open ➔</span></div>
+      </div>`;
+    });
+    (d.files || []).forEach(fl => {
+      html += `<div class="file-row">
+        <div class="file-info">
+          <div class="file-name">📄 ${escHtml(fl.name)}</div>
+          <div class="file-meta">${escHtml(fl.size_str)} • ${escHtml(fl.mtime_str)}</div>
+        </div>
+        <div class="file-actions">
+          <button class="sm primary" style="padding:6px 10px;" onclick="pushLocalPhoneFile('${escJs(fl.path)}', '${escJs(fl.name)}')">📤 To PC</button>
+        </div>
+      </div>`;
+    });
+    if (!html) {
+      html = '<div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">Folder is empty</div>';
+    }
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:12px;">Error: ${escHtml(e.message)}</div>`;
+  }
+}
+
+async function pushLocalPhoneFile(phonePath, name) {
+  const dest = document.getElementById('pcDestInput').value.trim() || 'C:\\Users\\ebbeh\\Downloads';
+  const statusEl = document.getElementById('ftStatus');
+  statusEl.textContent = `Sending ${name}...`;
+  toast(`📤 Sending ${name} to PC...`);
+  try {
+    const r = await fetch(`/api/push_local_file?path=${encodeURIComponent(phonePath)}&dest=${encodeURIComponent(dest)}`);
+    const d = await r.json();
+    if (d.ok) {
+      statusEl.textContent = `✓ Sent ${name} (${d.size_str})`;
+      toast(`✅ Sent to PC: ${name}`);
+    } else {
+      statusEl.textContent = 'Upload failed';
+      toast(`❌ Failed: ${d.error || 'Unknown error'}`);
+    }
+  } catch (e) {
+    statusEl.textContent = 'Error';
+    toast('❌ Error: ' + e.message);
+  }
+}
+
+async function loadPCFiles(path) {
+  const target = path || curPcBrowsePath || 'C:\\Users\\ebbeh\\Downloads';
+  const box = document.getElementById('pcFileList');
+  box.innerHTML = '<div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">⏳ Loading PC folder...</div>';
+  try {
+    const r = await fetch('/api/pc_browse?path=' + encodeURIComponent(target));
+    const d = await r.json();
+    if (!d.ok) {
+      box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:14px;">${escHtml(d.error || 'Could not browse PC')}</div>`;
+      return;
+    }
+    curPcBrowsePath = d.current_path || target;
+    curPcParentPath = d.parent_path || '';
+    document.getElementById('pcCurPathBar').textContent = '💻 ' + curPcBrowsePath;
+    renderPCFileItems(d.folders || [], d.files || [], d.ip || '');
+  } catch (e) {
+    box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:14px;">Error: ${escHtml(e.message)}</div>`;
+  }
+}
+
+function goPcUp() {
+  if (curPcParentPath) {
+    loadPCFiles(curPcParentPath);
+  } else {
+    toast('Already at drive root');
+  }
+}
+
+async function searchPCFiles() {
+  const q = document.getElementById('pcSearchInput').value.trim();
+  if (!q) {
+    loadPCFiles(curPcBrowsePath);
+    return;
+  }
+  const box = document.getElementById('pcFileList');
+  box.innerHTML = `<div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">🔍 Searching PC for "${escHtml(q)}"...</div>`;
+  try {
+    const r = await fetch(`/api/pc_search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(curPcBrowsePath)}`);
+    const d = await r.json();
+    if (!d.ok) {
+      box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:14px;">${escHtml(d.error || 'Search failed')}</div>`;
+      return;
+    }
+    document.getElementById('pcCurPathBar').textContent = `🔍 Search results for "${q}" (${(d.files || []).length})`;
+    renderPCFileItems([], d.files || [], d.ip || '');
+  } catch (e) {
+    box.innerHTML = `<div style="text-align:center; color:#fca5a5; font-size:12px; padding:14px;">Error: ${escHtml(e.message)}</div>`;
+  }
+}
+
+function renderPCFileItems(folders, files, pcIp) {
+  const box = document.getElementById('pcFileList');
+  let html = '';
+  if (curPcParentPath) {
+    html += `<div class="file-row" style="cursor:pointer; background:#1e293b;" onclick="loadPCFiles('${escJs(curPcParentPath)}')">
+      <div class="file-info"><div class="file-name">⬆️ .. (Parent Folder)</div></div>
+    </div>`;
+  }
+  folders.forEach(fld => {
+    html += `<div class="file-row" style="cursor:pointer;" onclick="loadPCFiles('${escJs(fld.path)}')">
+      <div class="file-info"><div class="file-name">📁 ${escHtml(fld.name)}</div></div>
+      <div class="file-actions"><span style="font-size:11px; color:var(--muted);">Open ➔</span></div>
+    </div>`;
+  });
+  files.forEach(fl => {
+    const icon = fl.category === 'video' ? '🎬' : fl.category === 'audio' ? '🎵' : fl.category === 'image' ? '🖼️' : '📄';
+    const dlUrl = pcIp ? `http://${pcIp}:8888/download?path=${encodeURIComponent(fl.path)}` : `/api/pull_to_phone?path=${encodeURIComponent(fl.path)}`;
+    html += `<div class="file-row">
+      <div class="file-info">
+        <div class="file-name">${icon} ${escHtml(fl.name)}</div>
+        <div class="file-meta">${escHtml(fl.size_str || '')}</div>
+      </div>
+      <div class="file-actions">
+        <button class="sm success" style="padding:6px 8px;" onclick="pullFileToPhone('${escJs(fl.path)}', '${escJs(fl.name)}')" title="Save directly to Phone Downloads">📥 Phone</button>
+        <button class="sm" style="padding:6px 8px;" onclick="window.open('${escJs(dlUrl)}', '_blank')" title="Browser Download">⬇️</button>
+        <button class="sm" style="padding:6px 8px;" onclick="openFileOnPC('${escJs(fl.path)}')" title="Open on PC Screen">💻</button>
+      </div>
+    </div>`;
+  });
+  if (!html) {
+    html = '<div style="text-align:center; color:var(--muted); font-size:12px; padding:14px;">No files found in this folder</div>';
+  }
+  box.innerHTML = html;
+}
+
+async function pullFileToPhone(pcPath, name) {
+  const statusEl = document.getElementById('ftStatus');
+  statusEl.textContent = `Pulling ${name}...`;
+  toast(`📥 Saving ${name} to Phone Downloads...`);
+  try {
+    const r = await fetch('/api/pull_to_phone?path=' + encodeURIComponent(pcPath));
+    const d = await r.json();
+    if (d.ok) {
+      statusEl.textContent = `✓ Saved to Phone (${d.size_str})`;
+      toast(`✅ Saved to Phone Downloads: ${d.filename}`);
+    } else {
+      statusEl.textContent = 'Pull failed';
+      toast(`❌ Error: ${d.error || 'Failed'}`);
+    }
+  } catch (e) {
+    statusEl.textContent = 'Error';
+    toast('❌ Error: ' + e.message);
+  }
+}
+
+loadPhoneFiles('Download');
+loadDrives();
+loadStatus();
+setInterval(loadStatus, 8000);
+setInterval(loadDrives, 30000);
+</script>
+</body>
+</html>
+"""
+
+class RemoteHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _json(self, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        content_length = int(self.headers.get("Content-Length", 0))
+
+        if parsed.path == "/api/upload_file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            pc_dest = qs.get("path", ["C:\\Users\\ebbeh\\Downloads"])[0]
+            filename = os.path.basename(qs.get("filename", ["uploaded_file"])[0])
+            ip = get_pc_ip()
+
+            # Stream directly from Phone Browser -> PC Port 8888
+            if ensure_stream_server(ip):
+                try:
+                    q_path = urllib.parse.quote(pc_dest)
+                    q_name = urllib.parse.quote(filename)
+                    conn = http.client.HTTPConnection(ip, STREAM_PORT, timeout=180)
+                    conn.putrequest("POST", f"/upload?path={q_path}&filename={q_name}")
+                    conn.putheader("Content-Type", "application/octet-stream")
+                    conn.putheader("Content-Length", str(content_length))
+                    conn.endheaders()
+
+                    bytes_left = content_length
+                    while bytes_left > 0:
+                        chunk = self.rfile.read(min(bytes_left, CHUNK_SIZE))
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                        bytes_left -= len(chunk)
+
+                    resp = conn.getresponse()
+                    resp_body = resp.read().decode("utf-8", errors="replace")
+                    conn.close()
+                    self._json(json.loads(resp_body))
+                    return
+                except Exception:
+                    pass
+
+            # Fallback: save to temporary file and SCP to PC
+            try:
+                tmp_dir = tempfile.mkdtemp(prefix="pcremote_")
+                tmp_file = os.path.join(tmp_dir, filename)
+                bytes_left = content_length
+                with open(tmp_file, "wb") as f:
+                    while bytes_left > 0:
+                        chunk = self.rfile.read(min(bytes_left, CHUNK_SIZE))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        bytes_left -= len(chunk)
+                dest_clean = pc_dest.replace("\\", "/")
+                r = subprocess.run(["scp", tmp_file, f"probook:{dest_clean}/"], timeout=180)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if r.returncode == 0:
+                    self._json({"ok": True, "saved_to": f"{pc_dest}\\{filename}"})
+                else:
+                    self._json({"ok": False, "error": "SCP fallback failed"})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+
+        post_data = self.rfile.read(content_length).decode("utf-8", errors="replace") if content_length > 0 else ""
+        text = ""
+        try:
+            body_json = json.loads(post_data)
+            text = body_json.get("text", "")
+        except Exception:
+            qs = urllib.parse.parse_qs(post_data)
+            text = qs.get("text", [post_data])[0]
+
+        if parsed.path == "/api/save_peek":
+            try:
+                body_obj = json.loads(post_data)
+                kind = body_obj.get("kind", "webcam")
+                data_uri = body_obj.get("data_uri", "")
+                if "," in data_uri:
+                    b64_part = data_uri.split(",", 1)[1]
+                    img_bytes = base64.b64decode(b64_part)
+                    snaps_dir = os.path.join(PHONE_STORAGE_ROOT, "Pictures", "ProBook_Snaps")
+                    os.makedirs(snaps_dir, exist_ok=True)
+                    prefix = "ProBook_Webcam" if kind == "webcam" else "ProBook_Screen"
+                    fname = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+                    fpath = os.path.join(snaps_dir, fname)
+                    with open(fpath, "wb") as f:
+                        f.write(img_bytes)
+                    try:
+                        subprocess.Popen(["termux-media-scan", fpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except Exception:
+                        pass
+                    self._json({"ok": True, "filename": fname, "path": fpath})
+                    return
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+
+        if parsed.path == "/api/clip":
+            res = set_pc_clip(text)
+            self._json(res)
+            return
+
+        if parsed.path == "/api/phone_clip_set":
+            res = set_phone_clip(text)
+            self._json(res)
+            return
+
+        self._json({"ok": False, "error": "Endpoint not found"})
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/manifest.json":
+            self._json({
+                "name": "HP ProBook Remote",
+                "short_name": "PC Remote",
+                "start_url": "/",
+                "display": "standalone",
+                "background_color": "#0b0f19",
+                "theme_color": "#0b0f19",
+                "icons": [{"src": "/icon.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable"}]
+            })
+            return
+
+        if parsed.path == "/icon.svg":
+            svg = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+            <rect width="512" height="512" rx="115" fill="#0f172a"/>
+            <rect x="36" y="36" width="440" height="440" rx="95" fill="#1e293b" stroke="#3b82f6" stroke-width="12"/>
+            <rect x="110" y="130" width="292" height="190" rx="18" fill="#0b0f19" stroke="#60a5fa" stroke-width="14"/>
+            <path d="M70 345 H442 L412 380 H100 Z" fill="#3b82f6"/>
+            <path d="M270 165 L215 235 H260 L242 295 L302 220 H256 Z" fill="#10b981"/>
+            </svg>'''
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(svg)))
+            self.end_headers()
+            self.wfile.write(svg)
+            return
+
+        if parsed.path == "/api/phone_browse":
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_dir = qs.get("dir", ["Download"])[0]
+            self._json(browse_phone_storage(req_dir))
+            return
+
+        if parsed.path == "/api/push_local_file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            phone_path = qs.get("path", [""])[0]
+            pc_dest = qs.get("dest", ["C:\\Users\\ebbeh\\Downloads"])[0]
+            self._json(push_phone_file_to_pc(phone_path, pc_dest))
+            return
+
+        if parsed.path == "/api/pc_browse":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target = qs.get("path", ["C:\\Users\\ebbeh\\Downloads"])[0]
+            ip = get_pc_ip()
+            if ensure_stream_server(ip):
+                try:
+                    url = f"http://{ip}:{STREAM_PORT}/api/browse?path={urllib.parse.quote(target)}"
+                    with urllib.request.urlopen(url, timeout=5) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        data["ip"] = ip
+                        self._json(data)
+                        return
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)})
+                    return
+            self._json({"ok": False, "error": "PC Stream Server unreachable"})
+            return
+
+        if parsed.path == "/api/pc_search":
+            qs = urllib.parse.parse_qs(parsed.query)
+            q = qs.get("q", [""])[0]
+            target = qs.get("path", ["C:\\Users\\ebbeh\\Downloads"])[0]
+            ip = get_pc_ip()
+            if ensure_stream_server(ip):
+                try:
+                    url = f"http://{ip}:{STREAM_PORT}/api/search?q={urllib.parse.quote(q)}&path={urllib.parse.quote(target)}"
+                    with urllib.request.urlopen(url, timeout=8) as resp:
+                        files = json.loads(resp.read().decode("utf-8"))
+                        self._json({"ok": True, "files": files, "ip": ip})
+                        return
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)})
+                    return
+            self._json({"ok": False, "error": "PC Stream Server unreachable"})
+            return
+
+        if parsed.path == "/api/pull_to_phone":
+            qs = urllib.parse.parse_qs(parsed.query)
+            pc_path = qs.get("path", [""])[0]
+            if not pc_path:
+                self._json({"ok": False, "error": "Missing PC file path"})
+                return
+            self._json(pull_pc_file_to_phone(pc_path))
+            return
+
+        if parsed.path == "/api/open_pc_path":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target = qs.get("path", ["C:\\Users\\ebbeh\\Downloads"])[0]
+            if target.lower() == "documents":
+                target = "C:\\Users\\ebbeh\\OneDrive\\Documents"
+            ip = get_pc_ip()
+            try:
+                cmd_q = urllib.parse.quote(f'explorer.exe "{target}"')
+                urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={cmd_q}", timeout=3)
+                self._json({"ok": True, "msg": "Opened on PC Screen!"})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+
+        if parsed.path == "/api/pc_drives":
+            ip = get_pc_ip()
+            if ensure_stream_server(ip):
+                try:
+                    url = f"http://{ip}:{STREAM_PORT}/api/drives"
+                    with urllib.request.urlopen(url, timeout=4) as resp:
+                        drives = json.loads(resp.read().decode("utf-8"))
+                        self._json({"ok": True, "drives": drives})
+                        return
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)})
+                    return
+            self._json({"ok": False, "error": "Stream server offline"})
+            return
+
+        if parsed.path == "/api/screen_click":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                x = int(qs.get("x", ["0"])[0])
+                y = int(qs.get("y", ["0"])[0])
+            except ValueError:
+                x, y = 0, 0
+            btn = qs.get("btn", ["left"])[0]
+            # Fast 28ms C# Engine absolute positioning: home to (0,0) then offset by (x,y)
+            call_agent("/mouse?dx=-5000&dy=-5000", timeout=1.5)
+            call_agent(f"/mouse?dx={x}&dy={y}", timeout=1.5)
+            if btn == "left":
+                call_agent("/act?a=mouse_lclick", timeout=1.5)
+            elif btn == "double":
+                call_agent("/act?a=mouse_lclick", timeout=1.5)
+                time.sleep(0.06)
+                call_agent("/act?a=mouse_lclick", timeout=1.5)
+            elif btn == "right":
+                call_agent("/act?a=mouse_rclick", timeout=1.5)
+            self._json({"ok": True, "x": x, "y": y, "btn": btn})
+            return
+
+        if parsed.path == "/api/save_peek":
+            qs = urllib.parse.parse_qs(parsed.query)
+            kind = qs.get("kind", ["screen"])[0]
+            ip = get_pc_ip()
+            if not ensure_stream_server(ip):
+                self._json({"ok": False, "error": "📴 PC Unreachable"})
+                return
+            endpoint = "/api/webcam" if kind == "webcam" else "/api/screen"
+            try:
+                with urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}{endpoint}?t={int(time.time() * 1000)}", timeout=8) as resp:
+                    img_bytes = resp.read()
+                snaps_dir = os.path.join(PHONE_STORAGE_ROOT, "Pictures", "ProBook_Snaps")
+                os.makedirs(snaps_dir, exist_ok=True)
+                prefix = "ProBook_Webcam" if kind == "webcam" else "ProBook_Screen"
+                fname = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+                fpath = os.path.join(snaps_dir, fname)
+                with open(fpath, "wb") as f:
+                    f.write(img_bytes)
+                try:
+                    subprocess.Popen(["termux-media-scan", fpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+                self._json({"ok": True, "filename": fname, "path": fpath})
+                return
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+
+        if parsed.path == "/api/webcam_peek":
+            ip = get_pc_ip()
+            if not ensure_stream_server(ip):
+                self._json({"ok": False, "error": "📴 PC Unreachable! Connect PC to Hotspot or Tailscale."})
+                return
+            try:
+                webcam_url = f"http://{ip}:{STREAM_PORT}/api/webcam?t={int(time.time() * 1000)}"
+                with urllib.request.urlopen(webcam_url, timeout=8) as resp:
+                    img_bytes = resp.read()
+                    if img_bytes:
+                        b64_str = base64.b64encode(img_bytes).decode("ascii")
+                        self._json({"ok": True, "url": f"data:image/jpeg;base64,{b64_str}", "cam": "HP HD Camera"})
+                        return
+                self._json({"ok": False, "error": "📷 Camera busy or privacy shutter closed"})
+                return
+            except Exception as e:
+                self._json({"ok": False, "error": f"📷 Webcam error: {e}"})
+                return
+
+        if parsed.path == "/api/focus_app":
+            qs = urllib.parse.parse_qs(parsed.query)
+            name = qs.get("name", [""])[0].replace("'", "")
+            ip = get_pc_ip()
+            if name:
+                ps_focus = f"$p = Get-Process -Name '{name}' -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle }} | Select-Object -First 1; if ($p) {{ (New-Object -ComObject WScript.Shell).AppActivate($p.Id) }}"
+                b64_focus = encode_ps(ps_focus)
+                cmd_q = urllib.parse.quote(f"powershell -NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand {b64_focus}")
+                try:
+                    urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={cmd_q}", timeout=3)
+                except Exception:
+                    pass
+            self._json({"ok": True, "msg": f"Focused {name} on PC!"})
+            return
+
+        if parsed.path == "/api/stealth":
+            qs = urllib.parse.parse_qs(parsed.query)
+            mode = qs.get("mode", ["on"])[0]
+            if mode == "on":
+                call_agent("/act?a=vol_mute", timeout=2.0)
+                call_agent("/act?a=bright_20", timeout=2.0)
+                call_agent("/act?a=screen_off", timeout=2.0)
+                self._json({"ok": True, "msg": "🕵️ Stealth Active: PC Muted & Screen Off"})
+            else:
+                call_agent("/act?a=wake", timeout=2.0)
+                call_agent("/act?a=bright_80", timeout=2.0)
+                call_agent("/act?a=vol_up", timeout=2.0)
+                self._json({"ok": True, "msg": "☀️ Restored PC Screen & Audio"})
+            return
+
+        if parsed.path == "/api/launch_url":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target = qs.get("target", ["browser"])[0]
+            url = qs.get("url", [""])[0].replace('"', '')
+            if not url:
+                self._json({"ok": False, "error": "Missing URL"})
+                return
+            ip = get_pc_ip()
+            if target == "vlc":
+                ps_vlc = f"if (Test-Path 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe') {{ Start-Process 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe' -ArgumentList '{url}' }} else {{ Start-Process '{url}' }}"
+                cmd_str = f"powershell -NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand {encode_ps(ps_vlc)}"
+            else:
+                cmd_str = f'explorer.exe "{url}"'
+            try:
+                urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={urllib.parse.quote(cmd_str)}", timeout=3)
+            except Exception:
+                pass
+            self._json({"ok": True, "msg": "Launched on PC Screen!"})
+            return
+
+        if parsed.path == "/api/remote_dl":
+            qs = urllib.parse.parse_qs(parsed.query)
+            action = qs.get("action", ["status"])[0]
+            ip = get_pc_ip()
+            if action == "start":
+                mode = qs.get("mode", ["video"])[0]
+                url = qs.get("url", [""])[0].replace('"', '')
+                if mode not in ["video", "audio", "file"] or not url:
+                    self._json({"ok": False, "error": "Invalid parameters"})
+                    return
+                cmd_str = f'dl {mode} "{url}" -Background'
+                try:
+                    urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={urllib.parse.quote(cmd_str)}", timeout=4)
+                except Exception:
+                    pass
+                self._json({"ok": True, "msg": f"🚀 Started {mode.upper()} download on PC!"})
+                return
+            elif action == "kill":
+                try:
+                    urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={urllib.parse.quote('dl kill')}", timeout=4)
+                except Exception:
+                    pass
+                self._json({"ok": True, "msg": "🛑 Stopped all PC downloads"})
+                return
+            else:
+                try:
+                    with urllib.request.urlopen(f"http://{ip}:{STREAM_PORT}/api/exec_gui?cmd={urllib.parse.quote('dl status')}&wait=1", timeout=6) as resp:
+                        d = json.loads(resp.read().decode("utf-8"))
+                        clean_out = re.sub(r"\x1b\[[0-9;]*m", "", d.get("output", "") or "No active downloads.")
+                        self._json({"ok": True, "output": clean_out.strip()})
+                except Exception as e:
+                    self._json({"ok": False, "output": f"Error: {e}"})
+                return
+
+        if parsed.path == "/api/streamer_url":
+            ip = get_pc_ip()
+            target_path = ""
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "path" in qs:
+                target_path = qs["path"][0]
+            if target_path == "screen":
+                stream_url = f"http://{ip}:8888/api/screen"
+            else:
+                stream_url = f"http://{ip}:8888/"
+                if target_path:
+                    stream_url += f"#path={urllib.parse.quote(target_path)}"
+            self._json({"ok": True, "url": stream_url})
+            return
+
+        if parsed.path == "/api/clip":
+            qs = urllib.parse.parse_qs(parsed.query)
+            text = qs.get("text", [""])[0]
+            res = set_pc_clip(text)
+            self._json(res)
+            return
+
+        if parsed.path == "/api/clip_get":
+            res = get_pc_clip()
+            self._json(res)
+            return
+
+        if parsed.path == "/api/phone_clip_get":
+            res = get_phone_clip()
+            self._json(res)
+            return
+
+        if parsed.path == "/api/phone_clip_set":
+            qs = urllib.parse.parse_qs(parsed.query)
+            text = qs.get("text", [""])[0]
+            res = set_phone_clip(text)
+            self._json(res)
+            return
+
+        if parsed.path == "/api/sync_to_pc":
+            clip = get_phone_clip()
+            if not clip.get("ok") or not clip.get("text"):
+                self._json({"ok": False, "error": "Phone clipboard is empty or inaccessible"})
+                return
+            res = set_pc_clip(clip["text"])
+            res["text"] = clip["text"]
+            self._json(res)
+            return
+
+        if parsed.path == "/api/sync_from_pc":
+            clip = get_pc_clip()
+            if not clip.get("ok"):
+                self._json(clip)
+                return
+            txt = clip.get("text", "")
+            set_phone_clip(txt)
+            self._json({"ok": True, "text": txt, "msg": "PC clipboard synced to Phone!"})
+            return
+
+        if parsed.path.startswith("/api/"):
+            agent_Endpoint = parsed.path[4:]
+            if parsed.query:
+                agent_Endpoint += "?" + parsed.query
+            timeout = 120.0 if parsed.path == "/api/chat" else 3.0
+            res = call_agent(agent_Endpoint, timeout=timeout)
+            self._json(res)
+            return
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), RemoteHandler)
+    print(f"ProBook Direct C# Remote running at http://127.0.0.1:{PORT}")
+    server.serve_forever()

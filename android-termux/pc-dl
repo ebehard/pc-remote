@@ -1,0 +1,189 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ==============================================================================
+# pc-dl: ProBook Headless Downloader & Transcoder CLI for Termux
+# ==============================================================================
+
+BOLD="\033[1m"
+GREEN="\033[1;32m"
+CYAN="\033[1;36m"
+YELLOW="\033[1;33m"
+RED="\033[1;31m"
+RESET="\033[0m"
+
+show_help() {
+    echo -e "${BOLD}${CYAN}ProBook Headless Downloader & Transcoder (${GREEN}pc-dl${CYAN})${RESET}"
+    echo -e "Control downloads & media conversions silently on your HP ProBook from Termux.\n"
+    echo -e "${BOLD}USAGE:${RESET}"
+    echo -e "  pc-dl <url>                     Interactively choose Video, Audio, or Aria2"
+    echo -e "  pc-dl -v, --video <url>         Download Video (Best MP4 / 1080p+)"
+    echo -e "  pc-dl -a, --audio <url>         Download Audio (Best MP3 / 320k)"
+    echo -e "  pc-dl -f, --file <url>          Fast Multi-Thread Direct Download (Aria2c 16x)"
+    echo -e "  pc-dl -b, --bg <v|a|f> <url>    Queue in background on PC (survives disconnect)"
+    echo -e "  pc-dl status, s [-w]            View active download speeds, CPU/RAM, and live log (-w to watch)"
+    echo -e "  pc-dl list, l                   List recently completed downloads on PC"
+    echo -e "  pc-dl fetch <file>              Pull a completed file from PC to phone Downloads"
+    echo -e "  pc-dl play <file>               Play media file on PC interactive screen"
+    echo -e "  pc-dl transcode <file> [preset] Transcode on PC (presets: compress, 720p, mp3, h265)"
+    echo -e "  pc-dl kill                      Stop all active downloads / transcodes on PC"
+    echo -e "  pc-dl help                      Show this help message\n"
+}
+
+CMD="$1"
+
+case "$CMD" in
+    ""|"help"|"-h"|"--help")
+        show_help
+        exit 0
+        ;;
+    "status"|"s")
+        shift
+        if [ "$1" = "-w" ] || [ "$1" = "--watch" ]; then
+            echo -e "${CYAN}Watching ProBook download tasks live (Press Ctrl+C to stop)...${RESET}"
+            while true; do
+                clear
+                pc 'dl status'
+                sleep 2
+            done
+        else
+            pc 'dl status'
+        fi
+        exit $?
+        ;;
+    "list"|"l")
+        pc 'dl list'
+        exit $?
+        ;;
+    "kill")
+        pc 'dl kill'
+        exit $?
+        ;;
+    "play")
+        shift
+        FILE="$*"
+        if [ -z "$FILE" ]; then
+            echo -e "${RED}Error: Specify a filename to play on PC.${RESET}"
+            exit 1
+        fi
+        echo -e "${CYAN}Launching on PC Screen: $FILE${RESET}"
+        pc "gui start \"\" \"C:\\Users\\ebbeh\\Downloads\\$FILE\""
+        exit $?
+        ;;
+    "fetch")
+        shift
+        FILE="$*"
+        if [ -z "$FILE" ]; then
+            echo -e "${YELLOW}Select file to fetch from PC:${RESET}"
+            pc 'dl list'
+            echo ""
+            read -p "Enter filename: " FILE
+        fi
+        if [ -z "$FILE" ]; then
+            echo -e "${RED}Aborted.${RESET}"
+            exit 1
+        fi
+        OUT_DIR="$HOME/storage/shared/Download"
+        mkdir -p "$OUT_DIR"
+        echo -e "${CYAN}Fetching '$FILE' from ProBook to Phone Downloads...${RESET}"
+        pc 'hostname' >/dev/null 2>&1
+        scp "probook:C:/Users/ebbeh/Downloads/$FILE" "$OUT_DIR/"
+        if [ $? -eq 0 ]; then
+            echo -e "${GREEN}✓ Successfully saved to: $OUT_DIR/$FILE${RESET}"
+            if command -v termux-media-scan >/dev/null 2>&1; then
+                termux-media-scan "$OUT_DIR/$FILE" >/dev/null 2>&1
+            fi
+        else
+            echo -e "${RED}Fetch failed.${RESET}"
+            exit 1
+        fi
+        exit 0
+        ;;
+    "transcode"|"tc")
+        shift
+        FILE="$1"
+        PRESET="${2:-compress}"
+        if [ -z "$FILE" ]; then
+            echo -e "${RED}Usage: pc-dl transcode <filename> [preset: compress|720p|mp3|h265]${RESET}"
+            exit 1
+        fi
+        echo -e "${CYAN}Transcoding on PC ($PRESET): $FILE${RESET}"
+        pc "dl transcode \"$FILE\" $PRESET"
+        exit $?
+        ;;
+    "-b"|"--bg"|"bg")
+        shift
+        TYPE="$1"
+        shift
+        URL="$*"
+        case "$TYPE" in
+            "v"|"video") ACTION="video" ;;
+            "a"|"audio") ACTION="audio" ;;
+            "f"|"file")  ACTION="file" ;;
+            *)
+                echo -e "${RED}Invalid type for background download. Use: v, a, or f${RESET}"
+                echo -e "Example: pc-dl -b v \"https://...\""
+                exit 1
+                ;;
+        esac
+        if [ -z "$URL" ]; then
+            echo -e "${RED}Error: URL is required.${RESET}"
+            exit 1
+        fi
+        pc "dl $ACTION \"$URL\" -Background"
+        exit $?
+        ;;
+    "-v"|"--video"|"video")
+        shift
+        URL="$*"
+        if [ -z "$URL" ]; then echo -e "${RED}Error: URL required.${RESET}"; exit 1; fi
+        pc "dl video \"$URL\""
+        exit $?
+        ;;
+    "-a"|"--audio"|"audio")
+        shift
+        URL="$*"
+        if [ -z "$URL" ]; then echo -e "${RED}Error: URL required.${RESET}"; exit 1; fi
+        pc "dl audio \"$URL\""
+        exit $?
+        ;;
+    "-f"|"--file"|"file")
+        shift
+        URL="$*"
+        if [ -z "$URL" ]; then echo -e "${RED}Error: URL required.${RESET}"; exit 1; fi
+        pc "dl file \"$URL\""
+        exit $?
+        ;;
+    http://*|https://*|magnet:*)
+        URL="$CMD"
+        echo -e "${CYAN}====================================================${RESET}"
+        echo -e "${BOLD} ProBook Headless Downloader${RESET}"
+        echo -e "${CYAN}====================================================${RESET}"
+        echo -e "URL: ${YELLOW}$URL${RESET}\n"
+        echo -e "  [1] 🎬 Download Video (Best MP4/1080p+)"
+        echo -e "  [2] 🎵 Download Audio (Best MP3)"
+        echo -e "  [3] ⚡ Fast Direct Download (Aria2 16x Threads)"
+        echo -e "  [4] 🚀 Queue Video in Background (Detach)"
+        echo -e "  [5] 🎵 Queue Audio in Background (Detach)"
+        echo -e "  [6] ⚡ Queue Aria2 in Background (Detach)"
+        echo -e "  [7] 🌐 Open on PC Browser Screen"
+        echo -e "  [0] ❌ Cancel\n"
+        read -p "Select option [1-7] (Default 1): " CHOICE
+        CHOICE="${CHOICE:-1}"
+
+        case "$CHOICE" in
+            1) pc "dl video \"$URL\"" ;;
+            2) pc "dl audio \"$URL\"" ;;
+            3) pc "dl file \"$URL\"" ;;
+            4) pc "dl video \"$URL\" -Background" ;;
+            5) pc "dl audio \"$URL\" -Background" ;;
+            6) pc "dl file \"$URL\" -Background" ;;
+            7) pc "gui explorer.exe \"$URL\"" ;;
+            *) echo "Cancelled." ;;
+        esac
+        exit 0
+        ;;
+    *)
+        echo -e "${RED}Unknown command: $CMD${RESET}"
+        show_help
+        exit 1
+        ;;
+esac

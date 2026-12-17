@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/bash
+ssh probook "$@"
+rc=$?
+if [ $rc -eq 255 ]; then
+    /data/data/com.termux/files/usr/bin/pc-discover && exec ssh probook "$@"
+fi
+exit $rc

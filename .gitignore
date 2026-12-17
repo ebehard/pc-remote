@@ -1,0 +1,6 @@
+pc-remote-project/.gitignore
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+.agentrouter_cookies.txt

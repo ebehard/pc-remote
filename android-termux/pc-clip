@@ -1,0 +1,121 @@
+#!/data/data/com.termux/files/usr/bin/python3
+import sys
+import os
+import json
+import urllib.request
+import urllib.parse
+import subprocess
+
+REMOTE_API = "http://127.0.0.1:8080"
+
+def usage():
+    print("""pc-clip - HP ProBook 440 G7 Fast Clipboard Sharing Tool
+
+Usage:
+  pc-clip                      Print PC clipboard text
+  pc-clip <text>               Copy <text> to PC clipboard
+  pc-clip -s, --sync, -c       Sync Phone clipboard -> PC clipboard
+  pc-clip -g, --get            Sync PC clipboard -> Phone clipboard & print
+  pc-clip -p, --paste          Trigger Paste (Ctrl+V) on PC
+  echo "data" | pc-clip        Stream stdin to PC clipboard
+  pc-clip -h, --help           Show this help message
+""")
+    sys.exit(0)
+
+def main():
+    args = sys.argv[1:]
+    
+    # Check if stdin has data (piped input)
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read()
+        if piped:
+            req = urllib.request.Request(
+                f"{REMOTE_API}/api/clip",
+                data=json.dumps({"text": piped}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    res = json.loads(r.read().decode())
+                    if res.get("ok"):
+                        print(f"📋 Copied {len(piped)} bytes from stdin to PC clipboard!")
+                        return
+                    else:
+                        print("Error:", res.get("error", "Unknown error"))
+                        sys.exit(1)
+            except Exception as e:
+                print("Error contacting PC Remote:", e)
+                sys.exit(1)
+
+    if not args:
+        # Default: get PC clipboard and print
+        try:
+            with urllib.request.urlopen(f"{REMOTE_API}/api/clip_get", timeout=4) as r:
+                res = json.loads(r.read().decode())
+                if res.get("ok"):
+                    txt = res.get("text", "")
+                    if txt:
+                        print(txt)
+                    else:
+                        print("(PC Clipboard is empty)")
+                else:
+                    print("Error:", res.get("error", "Could not reach PC"))
+        except Exception as e:
+            print("Error contacting PC Remote:", e)
+        return
+
+    arg = args[0]
+    if arg in ["-h", "--help", "help"]:
+        usage()
+    elif arg in ["-p", "--paste", "paste"]:
+        try:
+            with urllib.request.urlopen(f"{REMOTE_API}/api/paste", timeout=4) as r:
+                res = json.loads(r.read().decode())
+                print("📋 Pasted on PC!")
+        except Exception as e:
+            print("Error:", e)
+    elif arg in ["-s", "--sync", "-c", "--copy", "sync"]:
+        try:
+            with urllib.request.urlopen(f"{REMOTE_API}/api/sync_to_pc", timeout=6) as r:
+                res = json.loads(r.read().decode())
+                if res.get("ok"):
+                    txt = res.get("text", "")
+                    preview = txt[:60] + "..." if len(txt) > 60 else txt
+                    print(f"⚡ Phone clipboard synced to PC: \"{preview}\" ({len(txt)} chars)")
+                else:
+                    print("Error:", res.get("error", "Sync failed"))
+        except Exception as e:
+            print("Error:", e)
+    elif arg in ["-g", "--get", "get"]:
+        try:
+            with urllib.request.urlopen(f"{REMOTE_API}/api/sync_from_pc", timeout=6) as r:
+                res = json.loads(r.read().decode())
+                if res.get("ok"):
+                    txt = res.get("text", "")
+                    preview = txt[:60] + "..." if len(txt) > 60 else txt
+                    print(f"⚡ PC clipboard copied to Phone: \"{preview}\" ({len(txt)} chars)")
+                    print(txt)
+                else:
+                    print("Error:", res.get("error", "Failed"))
+        except Exception as e:
+            print("Error:", e)
+    else:
+        # Argument is the text to copy
+        text = " ".join(args)
+        req = urllib.request.Request(
+            f"{REMOTE_API}/api/clip",
+            data=json.dumps({"text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                res = json.loads(r.read().decode())
+                if res.get("ok"):
+                    print(f"📋 Copied to PC clipboard ({len(text)} chars)!")
+                else:
+                    print("Error:", res.get("error", "Failed"))
+        except Exception as e:
+            print("Error:", e)
+
+if __name__ == "__main__":
+    main()
