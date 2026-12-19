@@ -39,6 +39,6 @@ Welcome to **PC Remote**! This guide covers setting up the Android Termux client
 ```mermaid
 graph TD
     A[Android Termux / pc-remote] -->|1. Fast Local Wi-Fi ~2ms| B[Windows Host Agent :29555]
-    A -->|2. Fallback Worldwide| C[Tailscale IP 100.76.65.63] --> B
+    A -->|2. Fallback Worldwide| C[Tailscale IP 100.x.x.x] --> B
     B --> D[Windows Session 1 GUI & Shell]
 ```

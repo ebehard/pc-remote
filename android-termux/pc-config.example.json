@@ -1,6 +1,6 @@
 {
   "pc_hostname": "probook",
-  "tailscale_ip": "100.76.65.63",
+  "tailscale_ip": "100.x.x.x",
   "local_hotspot_ip": "",
   "agent_port": 29555,
   "stream_port": 8888,
